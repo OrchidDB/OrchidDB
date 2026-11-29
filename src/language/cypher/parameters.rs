@@ -567,6 +567,11 @@ fn value_to_expr(value: &Value) -> Result<Expr, ParameterBindError> {
         Value::BigInt(value) => Expr::Literal(Literal::Integer(value.to_string())),
         Value::UInt128(value) => Expr::Literal(Literal::Integer(value.to_string())),
         Value::String(value) => Expr::Literal(Literal::String(value.clone())),
+        Value::Temporal(tv) => Expr::Function {
+            name: tv.kind().to_string(),
+            distinct: false,
+            args: vec![Expr::Literal(Literal::String(tv.to_string()))],
+        },
         Value::List(items) => Expr::List(
             items
                 .iter()

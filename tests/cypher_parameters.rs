@@ -97,6 +97,19 @@ fn binds_float_parameter() {
 }
 
 #[test]
+fn binds_typed_datetime_parameter() {
+    let mut query = parse_query("RETURN $instant").unwrap();
+    let instant = orchiddb::ir::temporal::parse("localdatetime", "2012-06-01T00:00:00").unwrap();
+    let expected = Expr::Function {
+        name: "localdatetime".to_string(),
+        distinct: false,
+        args: vec![Expr::Literal(Literal::String(instant.to_string()))],
+    };
+    bind_parameters(&mut query, &params(&[("instant", Value::Temporal(instant))])).unwrap();
+    assert_eq!(first_return_expr(&query), &expected);
+}
+
+#[test]
 fn binds_list_parameter() {
     let mut query = parse_query("MATCH (n) WHERE n.id IN $ids RETURN n").unwrap();
     let ids = Value::List(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
