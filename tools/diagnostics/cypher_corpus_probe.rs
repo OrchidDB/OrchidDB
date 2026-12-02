@@ -16,6 +16,8 @@
 //! `--mapped-sql` compiles against declared physical SQL tables and exports
 //! `fixture_sql` (CREATE/INSERT) separately. A diagnostic request may include
 //! `schema: {nodes: [...], edges: [...]}`; otherwise fixture types are inferred.
+//! `--lean PATH` compiles mapped read queries with the Lean CLI and runs them on PostgreSQL.
+//! It uses psql connection options from PGHOST, PGPORT, PGUSER and PGDATABASE.
 //! `--describe-fixture` returns that inferred declaration without compilation.
 //! Unsupported fixture representations fail explicitly, without snapshot fallback.
 //! `--no-constant-folding` (with any SQL export mode) disables optional compiler
@@ -26,6 +28,7 @@
 //! `--rule-trace` additionally enables the bounded shared rule trace (256 entries).
 //! Both are diagnostic-only and leave ordinary export records unchanged.
 mod cypher_fixture_schema;
+mod cypher_lean;
 mod cypher_noop;
 #[cfg(feature = "duckdb")]
 #[path = "../../conformance/runner/src/relational_fixture.rs"]
@@ -148,6 +151,15 @@ async fn main() {
     let mapped_sql = std::env::args().any(|arg| arg == "--mapped-sql");
     let describe_fixture = std::env::args().any(|arg| arg == "--describe-fixture");
     let sql_only = conformance_sql || mapped_sql || std::env::args().any(|arg| arg == "--sql");
+    let lean = std::env::args_os().skip_while(|arg| arg != "--lean").nth(1);
+    assert!(
+        !std::env::args_os().any(|arg| arg == "--lean") || lean.is_some(),
+        "--lean requires the path to a Lean compiler"
+    );
+    assert!(
+        lean.is_none() || (!sql_only && !describe_fixture),
+        "--lean cannot be combined with fixture or SQL export modes"
+    );
     let no_constant_folding = std::env::args().any(|arg| arg == "--no-constant-folding");
     assert!(!no_constant_folding || sql_only, "--no-constant-folding requires --sql or --mapped-sql");
     for line in io::stdin().lock().lines() {
@@ -165,17 +177,23 @@ async fn main() {
             } => (
                 query,
                 setup,
-                parameters
-                    .into_iter()
-                    .map(|(name, value)| (name, parameter(value)))
-                    .collect(),
+                parameters,
                 procedures,
                 schema,
                 scenario_queries,
             ),
         };
+        let raw_parameters = parameters;
+        let parameters = raw_parameters.iter()
+            .map(|(name, value)| (name.clone(), parameter(value.clone())))
+            .collect();
+        let lean = lean.as_deref().map(std::path::Path::new);
         let result = AssertUnwindSafe(async move {
-            let mut graph = PropertyGraph::new();
+            let mut graph = match lean {
+                Some(binary) => cypher_lean::fixture(binary, &setup, &raw_parameters)
+                    .map_err(|e| format!("setup {e}"))?,
+                None => PropertyGraph::new(),
+            };
             let mut catalog = orchiddb::ir::procedures::ProcedureCatalog::new();
             for procedure in procedures {
                 use orchiddb::ir::procedures::{TableProcedure, ProcedureSignature};
@@ -215,18 +233,20 @@ async fn main() {
                     orchiddb::ir::diagnostics::without_constant_folding(work).await
                 } else { work.await };
             }
-            for statement in setup {
-                let plan = plan_query(&statement, &parameters, &catalog).map_err(|e| format!("setup {e}"))?;
-                orchiddb::ir::rel::runtime::execute(
-                    &plan,
-                    &graph,
-                    Some(std::time::Duration::from_secs(10)),
-                )
-                .await
-                .map_err(|e| format!("setup execution: {e}"))?;
+            if lean.is_none() {
+                for statement in setup {
+                    let plan = plan_query(&statement, &parameters, &catalog).map_err(|e| format!("setup {e}"))?;
+                    orchiddb::ir::rel::runtime::execute(
+                        &plan,
+                        &graph,
+                        Some(std::time::Duration::from_secs(10)),
+                    )
+                    .await
+                    .map_err(|e| format!("setup execution: {e}"))?;
+                }
             }
             let query_work = async {
-            if describe_fixture || mapped_sql {
+            if describe_fixture || mapped_sql || lean.is_some() {
                 let declaration = match schema {
                     Some(schema) => schema,
                     None => match cypher_fixture_schema::discover(&graph) {
@@ -235,10 +255,23 @@ async fn main() {
                     },
                 };
                 if describe_fixture { return Ok(serde_json::json!({"fixture_schema": declaration})); }
-                let (mapping, fixture_sql) = match cypher_fixture_schema::materialize(&graph, &declaration) {
+                let materialized = if lean.is_some() {
+                    cypher_fixture_schema::materialize_for(
+                        &graph, &declaration, orchiddb::ir::rel::sql::SqlDialect::Postgres,
+                    )
+                } else {
+                    cypher_fixture_schema::materialize(&graph, &declaration)
+                };
+                let (mapping, fixture_sql) = match materialized {
                     Ok(value) => value,
                     Err(error) => return Ok(serde_json::json!({"fixture_schema":declaration,"error":error,"schema_mode":"declared_physical_tables","fixture_loaded":false,"validation":"fixture_error","validation_error":error})),
                 };
+                if let Some(binary) = lean {
+                    if !catalog.is_empty() {
+                        return Ok(serde_json::json!({"stage": "bridge", "error": "Lean compiler does not receive registered procedures"}));
+                    }
+                    return Ok(cypher_lean::execute(binary, &mapping, &fixture_sql, &query, &raw_parameters));
+                }
                 let mut output = serde_json::json!({"fixture_schema": declaration, "fixture_sql": fixture_sql, "schema_mode": "declared_physical_tables"});
                 let plan = plan_query(&query, &parameters, &catalog)?;
                 if cypher_noop::is_noop(&plan, &catalog) {

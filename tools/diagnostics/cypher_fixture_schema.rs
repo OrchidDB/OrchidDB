@@ -295,8 +295,13 @@ fn table(
         batches: vec![batch],
     })
 }
+#[cfg(test)]
 fn fixture_table_sql(table: &TableData) -> Result<Vec<String>, String> {
-    let mut sql = sql::table_setup_sql(SqlDialect::DuckDb, table).map_err(|e| e.to_string())?;
+    fixture_table_sql_for(table, SqlDialect::DuckDb)
+}
+
+fn fixture_table_sql_for(table: &TableData, dialect: SqlDialect) -> Result<Vec<String>, String> {
+    let mut sql = sql::table_setup_sql(dialect, table).map_err(|e| e.to_string())?;
     sql[0] = sql[0]
         .replace("\"__id\" BIGINT", "\"__id\" BIGINT PRIMARY KEY")
         .replace("\"__src\" BIGINT", "\"__src\" BIGINT NOT NULL")
@@ -307,6 +312,14 @@ fn fixture_table_sql(table: &TableData) -> Result<Vec<String>, String> {
 pub fn materialize(
     graph: &PropertyGraph,
     d: &Declaration,
+) -> Result<(Arc<GraphMapping>, Vec<String>), String> {
+    materialize_for(graph, d, SqlDialect::DuckDb)
+}
+
+pub fn materialize_for(
+    graph: &PropertyGraph,
+    d: &Declaration,
+    dialect: SqlDialect,
 ) -> Result<(Arc<GraphMapping>, Vec<String>), String> {
     let mut mapping = GraphMapping::new();
     let mut setup = Vec::new();
@@ -371,7 +384,7 @@ pub fn materialize(
             node = node.property(key, key);
         }
         mapping.map_node(node);
-        setup.extend(fixture_table_sql(&t)?);
+        setup.extend(fixture_table_sql_for(&t, dialect)?);
     }
     for rel in graph.rel_types() {
         for id in graph.edge_ids(&rel) {
@@ -436,7 +449,7 @@ pub fn materialize(
             edge = edge.property(key, key);
         }
         mapping.map_edge_partition(edge);
-        setup.extend(fixture_table_sql(&t)?);
+        setup.extend(fixture_table_sql_for(&t, dialect)?);
     }
     Ok((Arc::new(mapping), setup))
 }
