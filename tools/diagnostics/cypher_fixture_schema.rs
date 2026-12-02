@@ -295,13 +295,112 @@ fn table(
         batches: vec![batch],
     })
 }
+fn postgres_temporal_type(ty: &DataType) -> Option<DataType> {
+    if super::cypher_lean::encoded_temporal(ty) {
+        return Some(domain::json_type());
+    }
+    match ty {
+        DataType::List(item) => {
+            let ty = postgres_temporal_type(item.data_type())?;
+            Some(DataType::List(Arc::new(
+                item.as_ref().clone().with_data_type(ty),
+            )))
+        }
+        _ => None,
+    }
+}
+
+fn postgres_temporal_cell(value: ScalarValue, target: &DataType) -> Result<ScalarValue, String> {
+    if let (ScalarValue::List(list), DataType::List(item)) = (&value, target) {
+        use arrow::array::Array;
+        if list.is_null(0) {
+            return ScalarValue::try_from(target).map_err(|error| error.to_string());
+        }
+        let values = list.value(0);
+        let values = (0..values.len())
+            .map(|i| {
+                let value =
+                    ScalarValue::try_from_array(&values, i).map_err(|error| error.to_string())?;
+                postgres_temporal_cell(value, item.data_type())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(ScalarValue::List(ScalarValue::new_list(
+            &values,
+            item.data_type(),
+            item.is_nullable(),
+        )));
+    }
+    match domain::storage(&value).map_err(|error| error.to_string())? {
+        ScalarValue::Utf8(Some(text)) => {
+            let parsed = TemporalValue::decode(&text)?;
+            let packed = super::cypher_lean::temporal_json(&parsed);
+            domain::json_scalar(&packed.to_string()).map_err(|error| error.to_string())
+        }
+        ScalarValue::Utf8(None) => ScalarValue::try_from(target).map_err(|error| error.to_string()),
+        _ => Err("invalid temporal fixture storage".to_owned()),
+    }
+}
+
+fn postgres_temporal_table(table: &TableData) -> Result<TableData, String> {
+    let fields = table
+        .schema
+        .fields()
+        .iter()
+        .map(|field| match postgres_temporal_type(field.data_type()) {
+            Some(ty) => Arc::new(field.as_ref().clone().with_data_type(ty)),
+            None => field.clone(),
+        })
+        .collect::<Vec<_>>();
+    let schema = Arc::new(Schema::new(fields));
+    let batches = table
+        .batches
+        .iter()
+        .map(|batch| {
+            let columns = batch
+                .columns()
+                .iter()
+                .zip(schema.fields())
+                .map(|(column, field)| {
+                    let target = field.data_type();
+                    if column.data_type() == target {
+                        return Ok(column.clone());
+                    }
+                    if column.is_empty() {
+                        return Ok(arrow::array::new_empty_array(target));
+                    }
+                    let cells = (0..column.len())
+                        .map(|row| {
+                            let value = ScalarValue::try_from_array(column, row)
+                                .map_err(|error| error.to_string())?;
+                            postgres_temporal_cell(value, target)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ScalarValue::iter_to_array(cells).map_err(|error| error.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            RecordBatch::try_new(schema.clone(), columns).map_err(|error| error.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(TableData {
+        name: table.name.clone(),
+        schema,
+        batches,
+    })
+}
+
 #[cfg(test)]
 fn fixture_table_sql(table: &TableData) -> Result<Vec<String>, String> {
     fixture_table_sql_for(table, SqlDialect::DuckDb)
 }
 
 fn fixture_table_sql_for(table: &TableData, dialect: SqlDialect) -> Result<Vec<String>, String> {
-    let mut sql = sql::table_setup_sql(dialect, table).map_err(|e| e.to_string())?;
+    let materialized = if dialect == SqlDialect::Postgres {
+        Some(postgres_temporal_table(table)?)
+    } else {
+        None
+    };
+    let mut sql = sql::table_setup_sql(dialect, materialized.as_ref().unwrap_or(table))
+        .map_err(|e| e.to_string())?;
     sql[0] = sql[0]
         .replace("\"__id\" BIGINT", "\"__id\" BIGINT PRIMARY KEY")
         .replace("\"__src\" BIGINT", "\"__src\" BIGINT NOT NULL")
@@ -457,6 +556,7 @@ pub fn materialize_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn richer_shapes_load_without_dropping_edges_labels_or_types() {
         for (setup, _expected) in [
@@ -607,6 +707,7 @@ mod tests {
         assert!(ScalarValue::try_from_array(&values, 2).unwrap().is_null());
     }
 
+    #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn declared_age_survives_an_empty_fixture_and_populated_rows_are_loaded() {
         let declaration = Declaration {
@@ -694,6 +795,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn postgres_fixture_packs_temporal_arrays_without_rounding() {
+        let t = orchiddb::ir::temporal::parse("time", "12:31:14.645876123+01:00").unwrap();
+        let table = table(
+            "temporal_values",
+            &["__id"],
+            &BTreeMap::from([("times".into(), "CYPHER_TEMPORAL_TIME[]".into())]),
+            vec![vec![Value::Int(1), Value::List(vec![Value::Temporal(t), Value::Null])]],
+        )
+        .unwrap();
+        let setup = fixture_table_sql_for(&table, SqlDialect::Postgres).unwrap();
+        assert!(setup[0].contains("\"times\" JSONB[]"));
+        assert!(setup[1].contains("12:31:14.645876123+01:00"));
+        assert!(setup[1].contains("645876123"));
     }
     #[test]
     fn typed_loader_rejects_lossy_values_and_undeclared_properties() {

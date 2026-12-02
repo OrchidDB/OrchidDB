@@ -15,7 +15,112 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub fn encoded_temporal(ty: &DataType) -> bool {
+    orchiddb::ir::functions::domain::descriptor(ty).is_some_and(|(name, storage)| {
+        name.starts_with("cypher_temporal") && *storage == DataType::Utf8
+    })
+}
+
+pub fn temporal_json(value: &temporal::TemporalValue) -> Value {
+    use chrono::Timelike;
+    use temporal::TemporalValue::*;
+    let clock = |t: chrono::NaiveTime| i64::from(t.num_seconds_from_midnight());
+    let key = match value {
+        Date(_) | WideDate(_) => json!([
+            9,
+            value.calendar_date().unwrap().epoch_days() * 86400,
+            0,
+            0,
+            ""
+        ]),
+        LocalTime(t) => json!([10, clock(*t), t.nanosecond(), 0, ""]),
+        Time(t, off) => json!([11, clock(*t) - i64::from(*off), t.nanosecond(), off, ""]),
+        LocalDateTime(_) | WideLocalDateTime(..) => {
+            let t = value.time().unwrap();
+            json!([
+                12,
+                value.calendar_date().unwrap().epoch_days() * 86400 + clock(t),
+                t.nanosecond(),
+                0,
+                ""
+            ])
+        }
+        DateTime(t, zone) => json!([
+            13,
+            t.timestamp(),
+            t.nanosecond(),
+            t.offset().local_minus_utc(),
+            zone.as_deref().unwrap_or("")
+        ]),
+        Duration {
+            months,
+            days,
+            seconds,
+            nanos,
+        } => json!([8, months, days, seconds, nanos]),
+    };
+    let mut components = serde_json::Map::new();
+    for name in [
+        "year",
+        "quarter",
+        "month",
+        "week",
+        "weekYear",
+        "day",
+        "ordinalDay",
+        "weekDay",
+        "dayOfWeek",
+        "dayOfQuarter",
+        "hour",
+        "minute",
+        "second",
+        "millisecond",
+        "microsecond",
+        "nanosecond",
+        "timezone",
+        "offset",
+        "offsetMinutes",
+        "offsetSeconds",
+        "epochSeconds",
+        "epochMillis",
+        "years",
+        "quarters",
+        "months",
+        "weeks",
+        "days",
+        "hours",
+        "minutes",
+        "seconds",
+        "milliseconds",
+        "microseconds",
+        "nanoseconds",
+        "quartersOfYear",
+        "monthsOfYear",
+        "monthsOfQuarter",
+        "daysOfWeek",
+        "minutesOfHour",
+        "secondsOfMinute",
+        "secondsOfHour",
+        "millisecondsOfSecond",
+        "microsecondsOfSecond",
+        "nanosecondsOfSecond",
+    ] {
+        let scalar = match value.component(name) {
+            GraphValue::Int(n) => json!(n),
+            GraphValue::BigInt(n) => n.to_string().parse::<Value>().unwrap_or(Value::Null),
+            GraphValue::String(s) => json!(s),
+            _ => continue,
+        };
+        components.insert(name.to_owned(), scalar);
+    }
+    let tag = format!("${}", value.kind());
+    json!({(tag): value.to_string(), "$temporal": key, "$components": components})
+}
+
 fn lean_type(ty: &DataType) -> Result<Value, String> {
+    if encoded_temporal(ty) {
+        return Ok(json!("jsonb"));
+    }
     if orchiddb::ir::functions::domain::descriptor(ty)
         == Some(("cypher_temporal", &DataType::Date32))
     {
