@@ -61,6 +61,8 @@ enum Request {
         #[serde(default)]
         procedures: Vec<Procedure>,
         #[serde(default)]
+        lean_procedures: Vec<serde_json::Value>,
+        #[serde(default)]
         schema: Option<cypher_fixture_schema::Declaration>,
         #[serde(default)]
         scenario_queries: Vec<String>,
@@ -165,13 +167,14 @@ async fn main() {
     for line in io::stdin().lock().lines() {
         let request: Request =
             serde_json::from_str(&line.expect("read query")).expect("JSON query");
-        let (query, setup, parameters, procedures, schema, scenario_queries) = match request {
-            Request::Query(query) => (query, Vec::new(), BTreeMap::new(), Vec::new(), None, Vec::new()),
+        let (query, setup, parameters, procedures, lean_procedures, schema, scenario_queries) = match request {
+            Request::Query(query) => (query, Vec::new(), BTreeMap::new(), Vec::new(), Vec::new(), None, Vec::new()),
             Request::Parameterized {
                 query,
                 setup,
                 parameters,
                 procedures,
+                lean_procedures,
                 schema,
                 scenario_queries,
             } => (
@@ -179,6 +182,7 @@ async fn main() {
                 setup,
                 parameters,
                 procedures,
+                lean_procedures,
                 schema,
                 scenario_queries,
             ),
@@ -190,8 +194,22 @@ async fn main() {
         let lean = lean.as_deref().map(std::path::Path::new);
         let result = AssertUnwindSafe(async move {
             let mut graph = match lean {
-                Some(binary) => cypher_lean::fixture(binary, &setup, &raw_parameters)
-                    .map_err(|e| format!("setup {e}"))?,
+                Some(binary) => {
+                    match cypher_lean::validate(binary, &query, &raw_parameters, &lean_procedures) {
+                        Ok(mut checked) => {
+                            let stage = if checked.get("parse_error").is_some() { Some("parse") }
+                                else if checked.get("compile_error").is_some() { Some("compile-check") }
+                                else { None };
+                            if let Some(stage) = stage {
+                                checked["stage"] = serde_json::json!(stage);
+                                return Ok(checked);
+                            }
+                        }
+                        Err(error) => return Ok(serde_json::json!({"stage": "bridge", "error": error})),
+                    }
+                    cypher_lean::fixture(binary, &setup, &raw_parameters)
+                        .map_err(|e| format!("setup {e}"))?
+                }
                 None => PropertyGraph::new(),
             };
             let mut catalog = orchiddb::ir::procedures::ProcedureCatalog::new();
@@ -270,7 +288,7 @@ async fn main() {
                     if !catalog.is_empty() {
                         return Ok(serde_json::json!({"stage": "bridge", "error": "Lean compiler does not receive registered procedures"}));
                     }
-                    return Ok(cypher_lean::execute(binary, &mapping, &fixture_sql, &query, &raw_parameters));
+                    return Ok(cypher_lean::execute(binary, &graph, &mapping, &fixture_sql, &query, &raw_parameters, &lean_procedures));
                 }
                 let mut output = serde_json::json!({"fixture_schema": declaration, "fixture_sql": fixture_sql, "schema_mode": "declared_physical_tables"});
                 let plan = plan_query(&query, &parameters, &catalog)?;

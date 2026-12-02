@@ -295,13 +295,15 @@ fn table(
         batches: vec![batch],
     })
 }
-fn postgres_temporal_type(ty: &DataType) -> Option<DataType> {
-    if super::cypher_lean::encoded_temporal(ty) {
+fn postgres_fixture_type(ty: &DataType) -> Option<DataType> {
+    if super::cypher_lean::encoded_temporal(ty)
+        || orchiddb::ir::functions::scalar_union::is_type(ty)
+    {
         return Some(domain::json_type());
     }
     match ty {
         DataType::List(item) => {
-            let ty = postgres_temporal_type(item.data_type())?;
+            let ty = postgres_fixture_type(item.data_type())?;
             Some(DataType::List(Arc::new(
                 item.as_ref().clone().with_data_type(ty),
             )))
@@ -310,7 +312,7 @@ fn postgres_temporal_type(ty: &DataType) -> Option<DataType> {
     }
 }
 
-fn postgres_temporal_cell(value: ScalarValue, target: &DataType) -> Result<ScalarValue, String> {
+fn postgres_fixture_cell(value: ScalarValue, target: &DataType) -> Result<ScalarValue, String> {
     if let (ScalarValue::List(list), DataType::List(item)) = (&value, target) {
         use arrow::array::Array;
         if list.is_null(0) {
@@ -321,7 +323,7 @@ fn postgres_temporal_cell(value: ScalarValue, target: &DataType) -> Result<Scala
             .map(|i| {
                 let value =
                     ScalarValue::try_from_array(&values, i).map_err(|error| error.to_string())?;
-                postgres_temporal_cell(value, item.data_type())
+                postgres_fixture_cell(value, item.data_type())
             })
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(ScalarValue::List(ScalarValue::new_list(
@@ -329,6 +331,16 @@ fn postgres_temporal_cell(value: ScalarValue, target: &DataType) -> Result<Scala
             item.data_type(),
             item.is_nullable(),
         )));
+    }
+    if orchiddb::ir::functions::scalar_union::is_type(&value.data_type()) {
+        let json = match orchiddb::ir::functions::scalar_union::decode(&value) {
+            Some(Value::Null) => return ScalarValue::try_from(target).map_err(|e| e.to_string()),
+            Some(Value::Int(n) | Value::Long(n)) => serde_json::json!(n),
+            Some(Value::String(s)) => serde_json::json!(s),
+            Some(Value::Bool(b)) => serde_json::json!(b),
+            _ => return Err("invalid mixed fixture scalar".into()),
+        };
+        return domain::json_scalar(&json.to_string()).map_err(|e| e.to_string());
     }
     match domain::storage(&value).map_err(|error| error.to_string())? {
         ScalarValue::Utf8(Some(text)) => {
@@ -341,12 +353,12 @@ fn postgres_temporal_cell(value: ScalarValue, target: &DataType) -> Result<Scala
     }
 }
 
-fn postgres_temporal_table(table: &TableData) -> Result<TableData, String> {
+fn postgres_fixture_table(table: &TableData) -> Result<TableData, String> {
     let fields = table
         .schema
         .fields()
         .iter()
-        .map(|field| match postgres_temporal_type(field.data_type()) {
+        .map(|field| match postgres_fixture_type(field.data_type()) {
             Some(ty) => Arc::new(field.as_ref().clone().with_data_type(ty)),
             None => field.clone(),
         })
@@ -372,7 +384,7 @@ fn postgres_temporal_table(table: &TableData) -> Result<TableData, String> {
                         .map(|row| {
                             let value = ScalarValue::try_from_array(column, row)
                                 .map_err(|error| error.to_string())?;
-                            postgres_temporal_cell(value, target)
+                            postgres_fixture_cell(value, target)
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     ScalarValue::iter_to_array(cells).map_err(|error| error.to_string())
@@ -395,7 +407,7 @@ fn fixture_table_sql(table: &TableData) -> Result<Vec<String>, String> {
 
 fn fixture_table_sql_for(table: &TableData, dialect: SqlDialect) -> Result<Vec<String>, String> {
     let materialized = if dialect == SqlDialect::Postgres {
-        Some(postgres_temporal_table(table)?)
+        Some(postgres_fixture_table(table)?)
     } else {
         None
     };
@@ -459,6 +471,10 @@ pub fn materialize_for(
             }
             physical_properties.insert("__labels".into(), "VARCHAR[]".into());
         }
+        let label_sets = dynamic_labels && dialect == SqlDialect::Postgres;
+        if label_sets && physical_properties.insert("__lean_label_set".into(), "VARCHAR".into()).is_some() {
+            return Err("fixture property conflicts with label set column".into());
+        }
         for id in ids {
             let labels = graph.node_labels(&n.label, id.clone());
             let mut row = vec![Value::Int(
@@ -467,6 +483,8 @@ pub fn materialize_for(
             for key in physical_properties.keys() {
                 row.push(if dynamic_labels && key == "__labels" {
                     Value::List(labels.iter().cloned().map(Value::String).collect())
+                } else if label_sets && key == "__lean_label_set" {
+                    Value::String(super::cypher_lean::label_set(&labels))
                 } else {
                     graph.node_property(&n.label, id.clone(), key)
                 });

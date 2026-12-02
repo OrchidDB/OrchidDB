@@ -118,7 +118,7 @@ pub fn temporal_json(value: &temporal::TemporalValue) -> Value {
 }
 
 fn lean_type(ty: &DataType) -> Result<Value, String> {
-    if encoded_temporal(ty) {
+    if encoded_temporal(ty) || orchiddb::ir::functions::scalar_union::is_type(ty) {
         return Ok(json!("jsonb"));
     }
     if orchiddb::ir::functions::domain::descriptor(ty)
@@ -146,19 +146,35 @@ fn table_name(source: &MappedSource) -> Result<&str, String> {
     }
 }
 
-fn mapping_wire(mapping: &GraphMapping) -> Result<Value, String> {
+pub fn label_set(labels: &[String]) -> String {
+    let mut labels = labels.to_vec();
+    labels.sort_unstable();
+    json!(labels).to_string()
+}
+
+fn mapping_wire(graph: &PropertyGraph, mapping: &GraphMapping) -> Result<Value, String> {
     let mut nodes = Vec::new();
     for label in mapping.labels() {
         let node = mapping.node(&label).ok_or("missing node mapping")?;
-        if node.labels_column.is_some() {
-            return Err(format!(
-                "dynamic labels on {label:?} require a Lean mapping"
-            ));
-        }
-        nodes.push(json!({
+        let mut value = json!({
             "label": label, "table": table_name(&node.source)?, "key": node.id_column.columns(),
             "properties": node.properties.iter().collect::<Vec<_>>()
-        }));
+        });
+        if node.labels_column.is_some() {
+            let mut subtypes = std::collections::BTreeSet::new();
+            for id in graph.node_ids(&label).map_err(|e| e.to_string())? {
+                let labels = graph.node_labels(&label, id);
+                let set = label_set(&labels);
+                subtypes.extend(
+                    labels
+                        .into_iter()
+                        .filter(|other| other != &label)
+                        .map(|other| (other, set.clone())),
+                );
+            }
+            value["subtypes"] = json!({"column": "__lean_label_set", "values": subtypes});
+        }
+        nodes.push(value);
     }
 
     let mut edges = Vec::new();
@@ -362,9 +378,9 @@ fn postgres(setup: &[String], sql: &str) -> Result<Value, Value> {
     .expect("write to string");
     writeln!(script, "\\echo {QUERY_BOUND}").expect("write to string");
     script.push_str(concat!(
-        "SELECT json_build_object('columns', (SELECT json_agg(attname ORDER BY attnum) ",
+        "SELECT json_build_object('columns', (SELECT COALESCE(json_agg(attname ORDER BY attnum), '[]'::json) ",
         "FROM pg_attribute WHERE attrelid = 'pg_temp.__orchid_lean_result'::regclass AND attnum > 0), ",
-        "'types', (SELECT json_agg(atttypid::regtype::text ORDER BY attnum) FROM pg_attribute ",
+        "'types', (SELECT COALESCE(json_agg(atttypid::regtype::text ORDER BY attnum), '[]'::json) FROM pg_attribute ",
         "WHERE attrelid = 'pg_temp.__orchid_lean_result'::regclass AND attnum > 0), ",
         "'rows', (SELECT COALESCE(json_agg(row_to_json(r.*)), '[]'::json) FROM pg_temp.__orchid_lean_result r));\n",
         "ROLLBACK;\n"
@@ -393,10 +409,25 @@ fn postgres(setup: &[String], sql: &str) -> Result<Value, Value> {
         } else {
             "postgres-fixture"
         };
-        return Err(failure(
-            stage,
-            String::from_utf8_lossy(&output.stderr).trim(),
-        ));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut error = failure(stage, stderr.trim());
+        if stage == "postgres-execute" {
+            let code = stderr
+                .split_once("CypherError:")
+                .map(|(_, suffix)| {
+                    suffix
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect::<String>()
+                })
+                .or_else(|| {
+                    (stderr.contains("percentile value") && stderr.contains("not between 0 and 1"))
+                        .then(|| "NumberOutOfRange".to_owned())
+                });
+            error["runtime_error"] = json!(stderr.trim());
+            error["runtime_error_code"] = json!(code);
+        }
+        return Err(error);
     }
     written.map_err(|e| failure("postgres-connect", e))?;
     let mut result: Value = serde_json::from_str(stdout.lines().last().unwrap_or_default())
@@ -421,14 +452,32 @@ fn failure(stage: &str, error: impl ToString) -> Value {
     json!({"stage": stage, "error": error.to_string()})
 }
 
+pub fn validate(
+    binary: &Path,
+    query: &str,
+    params: &BTreeMap<String, Value>,
+    procedures: &[Value],
+) -> Result<Value, String> {
+    let reply = invoke(
+        binary,
+        "--validate-request",
+        json!({
+            "query": query, "params": params, "procedures": procedures
+        }),
+    )?;
+    serde_json::from_str(&reply).map_err(|error| error.to_string())
+}
+
 pub fn execute(
     binary: &Path,
+    graph: &PropertyGraph,
     mapping: &GraphMapping,
     setup: &[String],
     query: &str,
     params: &BTreeMap<String, Value>,
+    procedures: &[Value],
 ) -> Value {
-    let mapping = match mapping_wire(mapping) {
+    let mapping = match mapping_wire(graph, mapping) {
         Ok(mapping) => mapping,
         Err(error) => return failure("mapping", error),
     };
@@ -437,7 +486,7 @@ pub fn execute(
         "--compile-request",
         json!({
             "mapping": mapping, "query": query, "params": params,
-            "exact_temporal_results": true
+            "exact_temporal_results": true, "procedures": procedures
         }),
     ) {
         Ok(sql) => sql,
