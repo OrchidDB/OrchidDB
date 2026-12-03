@@ -64,6 +64,34 @@ the corresponding time-of-day precision without a time zone. Exchange
 and graph-value descriptors preserve the declared precision. Source engines
 must support that precision; PostgreSQL rejects nanosecond timestamp and time mappings.
 
+### Managed PostgreSQL graphs
+
+`PostgresGraph` executes Cypher through `cypher-lean` with a caller-owned
+PostgreSQL session in autocommit mode. Provision the state table once with
+`CREATE TABLE public.graphs (name text PRIMARY KEY, revision bigint NOT NULL,
+payload text NOT NULL)` and grant the session access to its graphs. The
+application registers a graph before issuing queries.
+
+```rust,ignore
+use orchiddb_client::{PostgresGraph, Query};
+
+let mut graph = PostgresGraph::new(session, lean_binary, "public", "graphs", "people")?;
+graph.initialize().await?;
+let rows = graph.query(
+    Query::cypher(
+        "MERGE (p:Person {id: $id}) ON CREATE SET p.name = $name RETURN p.name AS name"
+    ).parameter("id", 7).parameter("name", "Ada")
+).await?;
+```
+
+Each graph occupies one versioned PostgreSQL row. A successful write commits
+with a revision check, and a competing writer causes the query to be evaluated
+again against the newer graph. A failed Cypher query leaves the stored graph
+unchanged. Result columns and ordered rows are returned as structured JSON
+values. This storage model is for managed graphs and loads the graph snapshot
+into Lean for each query. The mapped SQL connection continues to read
+application-owned tables through its separate schema mapping.
+
 ## Declared table functions
 
 Declare a row-producing SQL function with

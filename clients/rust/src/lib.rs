@@ -5,6 +5,7 @@ pub use arrow::record_batch::{RecordBatch, RecordBatchReader};
 pub use orchiddb::compiler::CompiledSql as SqlWork;
 pub use orchiddb::compiler::{Authorization, PermissionRelation, PermissionScope};
 pub use orchiddb::execution::{SqlDialect, SqlSession};
+pub use orchiddb::execution::postgres_graph::{GraphError as PostgresGraphError, GraphRows, PostgresGraph};
 pub use orchiddb::session::{Query, Schema};
 pub use orchiddb::streaming;
 #[cfg(feature = "opa")]

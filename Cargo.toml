@@ -79,6 +79,10 @@ name = "cypher_corpus_probe"
 path = "tools/diagnostics/cypher_corpus_probe.rs"
 
 [[example]]
+name = "postgres_graph_probe"
+path = "tools/diagnostics/postgres_graph_probe.rs"
+
+[[example]]
 name = "cypher_dbg"
 path = "tools/diagnostics/cypher_dbg.rs"
 
