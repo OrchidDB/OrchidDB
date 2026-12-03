@@ -8,6 +8,7 @@ pub mod plan;
 pub(crate) mod graph_values;
 pub mod exchange;
 pub mod postgres_graph;
+pub mod postgres_mapped;
 pub mod stream;
 #[cfg(feature = "trino")]
 pub mod trino;

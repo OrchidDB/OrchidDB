@@ -89,8 +89,43 @@ with a revision check, and a competing writer causes the query to be evaluated
 again against the newer graph. A failed Cypher query leaves the stored graph
 unchanged. Result columns and ordered rows are returned as structured JSON
 values. This storage model is for managed graphs and loads the graph snapshot
-into Lean for each query. The mapped SQL connection continues to read
-application-owned tables through its separate schema mapping.
+into Lean for each query.
+
+### Cypher writes to application tables on PostgreSQL
+
+`MappedPostgresGraph` uses the registered `Schema` to run Lean Cypher against
+application tables. Register the graph properties, node keys, and relationship
+endpoints as you would for mapped reads. The application supplies an autocommit
+PostgreSQL session at `READ COMMITTED`.
+An existing `Connection` can transfer its session and registered schema with
+`into_mapped_postgres_graph(lean_binary)`.
+
+```rust,ignore
+use orchiddb_client::{MappedPostgresGraph, Query, Schema};
+
+let schema = Schema::from_json(&std::fs::read_to_string("schema.json")?)?;
+let mut graph = MappedPostgresGraph::new(session, lean_binary, schema).await?;
+let rows = graph.query(
+    Query::cypher("MERGE (p:Person {email: $email}) ON CREATE SET p.name = $name RETURN p.name")
+        .parameter("email", "ada@example.org")
+        .parameter("name", "Ada")
+).await?;
+```
+
+The schema must give each new node or relationship a unique physical placement.
+Node mappings may declare a `labels_column` of type `list:string` for writable
+labels. Relationship mappings can use join tables or an owning row with a
+foreign key whose relationship key is the owning row's key. Composite keys
+and database-generated keys are supported. Cypher result rows reflect Lean's
+evaluation before SQL defaults and triggers run. Read generated values in a
+follow-up query, and use mapped keys as persistent identifiers.
+
+Lean evaluates a snapshot of the mapped rows. PostgreSQL locks the mapped
+tables, checks that the snapshot still matches, and applies the changes in one
+transaction. A concurrent change returns SQLSTATE `40001`. This execution path
+uses direct table mappings on one connection. Query-backed views, computed or
+federated relationships, and permission-scoped mappings use the separate read
+path.
 
 ## Declared table functions
 

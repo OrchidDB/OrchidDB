@@ -6,6 +6,7 @@ pub use orchiddb::compiler::CompiledSql as SqlWork;
 pub use orchiddb::compiler::{Authorization, PermissionRelation, PermissionScope};
 pub use orchiddb::execution::{SqlDialect, SqlSession};
 pub use orchiddb::execution::postgres_graph::{GraphError as PostgresGraphError, GraphRows, PostgresGraph};
+pub use orchiddb::execution::postgres_mapped::MappedPostgresGraph;
 pub use orchiddb::session::{Query, Schema};
 pub use orchiddb::streaming;
 #[cfg(feature = "opa")]
@@ -44,6 +45,20 @@ impl<S: SqlSession> Connection<S> {
     }
     pub fn with_catalog(session: S, catalog: Arc<dyn Catalog>) -> Self {
         Self { session, catalog, statistics: Default::default(), #[cfg(feature = "opa")] opa: None }
+    }
+    /// Use this connection's session and registered schema for Lean Cypher reads and writes.
+    pub async fn into_mapped_postgres_graph(
+        self,
+        lean: impl AsRef<std::path::Path>,
+    ) -> Result<MappedPostgresGraph<S>, PostgresGraphError<S::Error>> {
+        #[cfg(feature = "opa")]
+        if self.opa.is_some() {
+            return Err(PostgresGraphError::Graph(
+                "mapped PostgreSQL writes use database authorization and cannot inherit OPA policies".into(),
+            ));
+        }
+        let snapshot = self.catalog.snapshot().await.map_err(PostgresGraphError::Graph)?;
+        MappedPostgresGraph::new(self.session, lean, snapshot.schema).await
     }
     /// Bind a host-authenticated identity and policy to every query on this connection.
     #[cfg(feature = "opa")]

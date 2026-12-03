@@ -134,6 +134,9 @@ pub struct Node {
     /// available for schema validation and identity checking.
     #[serde(default)]
     pub source_query: Option<String>,
+    /// Optional array column carrying the actual labels of each node row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels_column: Option<String>,
     #[serde(default)]
     pub permission_scopes: Vec<PermissionScope>,
     pub id: KeyColumns,
@@ -856,6 +859,10 @@ fn prepare_graph_parsed(
         };
         n.parameters = node.parameters.clone();
         crate::catalog::relationship::validate_parameters(&n.parameters)?;
+        if let Some(column) = &node.labels_column {
+            check(&node.table, column, false)?;
+            n = n.labels_column(column);
+        }
         for (p, c) in &node.properties {
             check(&node.table, c, false)?;
             n = n.property(p, c);
